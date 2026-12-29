@@ -1,0 +1,6 @@
+fastmcp
+fastapi
+uvicorn
+ollama
+pandas
+openpyxl

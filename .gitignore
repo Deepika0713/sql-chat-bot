@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local database and source data
+database.db
+*.csv
+*.xlsx
+
+# Local editor/database settings
+.devdbrc
+
+# Secrets and credentials
+.env
+.env.*
+*.pem
+*.key
+credentials*
+
