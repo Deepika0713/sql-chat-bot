@@ -20,6 +20,10 @@ def _connect_read_write() -> sqlite3.Connection:
     return sqlite3.connect(DATABASE_RW_URI, uri=True)
 
 
+def _quote_identifier(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
 @mcp.tool
 def get_schema() -> str:
     """Return the records table definition and up to three sample rows."""
@@ -130,6 +134,117 @@ def execute_write_query(sql: str) -> str:
         rows_affected = cursor.rowcount
         connection.commit()
         return json.dumps({"rows_affected": rows_affected})
+    except sqlite3.Error as exc:
+        if connection is not None:
+            connection.rollback()
+        return f"SQL error: {exc}"
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+@mcp.tool
+def add_column(table_name: str, column_name: str, column_type: str = "TEXT") -> str:
+    """Add a column using a safe SQLite type; table and column names must be simple identifiers."""
+    identifier_pattern = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    if not identifier_pattern.fullmatch(table_name):
+        return "Query rejected: table_name must be a simple SQL identifier."
+    if not identifier_pattern.fullmatch(column_name):
+        return "Query rejected: column_name must be a simple SQL identifier."
+
+    normalized_type = column_type.strip().upper()
+    if normalized_type not in {"TEXT", "INTEGER", "REAL", "BLOB"}:
+        return "Query rejected: column_type must be TEXT, INTEGER, REAL, or BLOB."
+
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = _connect_read_write()
+        connection.execute("BEGIN")
+        table = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+        if table is None:
+            raise sqlite3.OperationalError(f"table '{table_name}' does not exist.")
+
+        columns = {
+            row[1].casefold()
+            for row in connection.execute(
+                f"PRAGMA table_info({_quote_identifier(table_name)})"
+            ).fetchall()
+        }
+        if column_name.casefold() in columns:
+            raise sqlite3.OperationalError(
+                f"column '{column_name}' already exists in table '{table_name}'."
+            )
+
+        sql = (
+            f"ALTER TABLE {_quote_identifier(table_name)} "
+            f"ADD COLUMN {_quote_identifier(column_name)} {normalized_type}"
+        )
+        connection.execute(sql)
+        connection.commit()
+        return json.dumps(
+            {
+                "column_added": column_name,
+                "table": table_name,
+                "type": normalized_type,
+                "sql_executed": sql,
+            }
+        )
+    except sqlite3.Error as exc:
+        if connection is not None:
+            connection.rollback()
+        return f"SQL error: {exc}"
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+@mcp.tool
+def drop_column(table_name: str, column_name: str) -> str:
+    """Remove one named column from an existing table without allowing arbitrary DDL."""
+    identifier_pattern = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    if not identifier_pattern.fullmatch(table_name):
+        return "Query rejected: table_name must be a simple SQL identifier."
+    if not identifier_pattern.fullmatch(column_name):
+        return "Query rejected: column_name must be a simple SQL identifier."
+
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = _connect_read_write()
+        connection.execute("BEGIN")
+        table = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+        if table is None:
+            raise sqlite3.OperationalError(f"table '{table_name}' does not exist.")
+
+        columns = {
+            row[1].casefold()
+            for row in connection.execute(
+                f"PRAGMA table_info({_quote_identifier(table_name)})"
+            ).fetchall()
+        }
+        if column_name.casefold() not in columns:
+            raise sqlite3.OperationalError(
+                f"column '{column_name}' does not exist in table '{table_name}'."
+            )
+
+        sql = (
+            f"ALTER TABLE {_quote_identifier(table_name)} "
+            f"DROP COLUMN {_quote_identifier(column_name)}"
+        )
+        connection.execute(sql)
+        connection.commit()
+        return json.dumps(
+            {
+                "column_dropped": column_name,
+                "table": table_name,
+                "sql_executed": sql,
+            }
+        )
     except sqlite3.Error as exc:
         if connection is not None:
             connection.rollback()
