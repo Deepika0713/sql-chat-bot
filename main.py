@@ -1,5 +1,9 @@
 import json
+import hashlib
+import hmac
+import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -10,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import ollama
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 from fastmcp import Client
 from mcp.types import Tool
@@ -19,6 +23,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from guardrails_layer import (
+    READ_ONLY_ROLE_MESSAGE,
     validate_add_column_request,
     validate_drop_column_request,
     validate_response_output,
@@ -38,6 +43,9 @@ ALLOWED_MEDIA_EXTENSIONS = {
 }
 MAX_ACTIVITY_LOGS = 200
 ACTIVITY_LOGS: deque[dict[str, Any]] = deque(maxlen=MAX_ACTIVITY_LOGS)
+_SESSION_LOCK = threading.Lock()
+_ACTIVE_SESSIONS: dict[str, dict[str, str]] = {}
+_PENDING_WRITES: dict[str, dict[str, str]] = {}
 _LOG_LOCK = threading.Lock()
 _SCHEMA_LOCK = threading.Lock()
 _PREVIOUS_SCHEMA: dict[str, set[str]] | None = None
@@ -45,8 +53,130 @@ app = FastAPI(title="Local SQL Chatbot")
 app.mount("/uploads", StaticFiles(directory=UPLOADS_DIR), name="uploads")
 
 
+def _password_hash(password: str) -> str:
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+_USERS = {
+    "admin": {
+        "password_hash": _password_hash(
+            os.getenv("SQL_CHAT_ADMIN_PASSWORD", "admin123")
+        ),
+        "role": "admin",
+    },
+    "user": {
+        "password_hash": _password_hash(
+            os.getenv("SQL_CHAT_USER_PASSWORD", "user123")
+        ),
+        "role": "user",
+    },
+}
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class ChatRequest(BaseModel):
+    question: str
+
+
+class ConfirmWriteRequest(BaseModel):
+    confirmation_id: str
+    confirmed: bool
+
+
+def get_current_user(
+    authorization: str | None = Header(default=None),
+) -> dict[str, str]:
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required. Sign in to continue.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    with _SESSION_LOCK:
+        user = _ACTIVE_SESSIONS.get(token)
+        if user is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Session is invalid or expired. Please sign in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return {**user, "token": token}
+
+
+def require_admin(current_user: dict[str, str]) -> None:
+    if current_user["role"] != "admin":
+        _record_activity(
+            "GUARDRAIL",
+            "Admin-only endpoint blocked",
+            "error",
+            0,
+            0,
+            role=current_user["role"],
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="GUARDRAIL BLOCK: this operation requires admin privileges.",
+        )
+
+
+@app.post("/login")
+async def login(request: LoginRequest) -> dict[str, str]:
+    username = request.username.strip().casefold()
+    user_record = _USERS.get(username)
+    supplied_hash = _password_hash(request.password)
+    if user_record is None or not hmac.compare_digest(
+        user_record["password_hash"],
+        supplied_hash,
+    ):
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    token = secrets.token_urlsafe(32)
+    with _SESSION_LOCK:
+        _ACTIVE_SESSIONS[token] = {
+            "username": username,
+            "role": user_record["role"],
+        }
+    return {
+        "token": token,
+        "username": username,
+        "role": user_record["role"],
+    }
+
+
+@app.post("/logout")
+async def logout(
+    current_user: dict[str, str] = Depends(get_current_user),
+) -> dict[str, str]:
+    with _SESSION_LOCK:
+        _ACTIVE_SESSIONS.pop(current_user["token"], None)
+        for confirmation_id, pending in list(_PENDING_WRITES.items()):
+            if pending["token"] == current_user["token"]:
+                _PENDING_WRITES.pop(confirmation_id, None)
+    return {"message": "Logged out."}
+
+
+@app.get("/session")
+async def get_session(
+    current_user: dict[str, str] = Depends(get_current_user),
+) -> dict[str, str]:
+    return {
+        "username": current_user["username"],
+        "role": current_user["role"],
+    }
+
+
 @app.post("/upload-media")
-async def upload_media(file: UploadFile = File(...)) -> dict[str, str]:
+async def upload_media(
+    file: UploadFile = File(...),
+    current_user: dict[str, str] = Depends(get_current_user),
+) -> dict[str, str]:
+    if current_user["role"] != "admin":
+        require_admin(current_user)
     extension = Path(file.filename or "").suffix.lower()
     if extension not in ALLOWED_MEDIA_EXTENSIONS:
         raise HTTPException(
@@ -70,10 +200,6 @@ async def upload_media(file: UploadFile = File(...)) -> dict[str, str]:
     return {"url": f"/uploads/{filename}", "type": media_type}
 
 
-class ChatRequest(BaseModel):
-    question: str
-
-
 HTML_PAGE = """<!doctype html>
 <html lang="en">
 <head>
@@ -87,9 +213,27 @@ HTML_PAGE = """<!doctype html>
     button, input { font: inherit; }
     button { color: inherit; cursor: pointer; }
     .topbar { height: 64px; display: flex; align-items: center; justify-content: space-between; padding: 0 24px; border-bottom: 1px solid #222a37; background: #111722; }
+    .topbar-right { display: flex; align-items: center; gap: 12px; }
+    .auth-controls { display: flex; align-items: center; gap: 10px; }
+    .auth-controls[hidden] { display: none; }
+    .role-badge { padding: 4px 8px; border-radius: 6px; font-size: .7rem; font-weight: 700; }
+    .role-admin { background: #1c3b2b; color: #9fe0b4; }
+    .role-user { background: #203752; color: #a9d0ff; }
+    .logout-button { padding: 6px 10px; border: 1px solid #354155; border-radius: 7px; background: #171f2b; }
+    .login-overlay, .confirm-overlay { position: fixed; inset: 0; z-index: 5; display: grid; place-items: center; padding: 20px; background: rgba(5, 8, 13, .82); }
+    .login-overlay[hidden], .confirm-overlay[hidden] { display: none; }
+    .login-card, .confirm-card { width: min(420px, 100%); padding: 24px; border: 1px solid #303b4d; border-radius: 12px; background: #121823; box-shadow: 0 18px 60px #0008; }
+    .login-card h1, .confirm-card h2 { margin: 0 0 8px; }
+    .login-card p { color: #9aa7ba; font-size: .84rem; line-height: 1.5; }
+    .login-form { display: grid; gap: 12px; margin-top: 18px; }
+    .login-hint { color: #8391a6 !important; font-size: .75rem !important; }
+    .confirm-card pre { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px; border-radius: 7px; background: #0d131b; }
+    .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
+    .cancel-button { padding: 9px 14px; border: 1px solid #354155; border-radius: 8px; background: #171f2b; }
     .brand { font-size: 1rem; font-weight: 700; letter-spacing: .02em; }
     .model-label { color: #9aa7ba; font-size: .82rem; }
     .layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(330px, 1fr); gap: 18px; max-width: 1600px; height: calc(100vh - 64px); min-height: 560px; margin: auto; padding: 18px; }
+    .layout:not(.authenticated) { display: none; }
     .chat-panel, .side-panel { min-width: 0; border: 1px solid #252e3d; border-radius: 12px; background: #121823; }
     .chat-panel { display: flex; flex-direction: column; overflow: hidden; }
     .panel-heading { padding: 18px 20px; border-bottom: 1px solid #252e3d; }
@@ -135,6 +279,7 @@ HTML_PAGE = """<!doctype html>
     .log-entry + .log-entry, .table-card + .table-card { margin-top: 9px; }
     .log-meta, .table-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .log-time, .rows-label { color: #8f9bb0; font-size: .72rem; }
+    .log-role { margin-left: 7px; }
     .operation, .status-badge, .new-badge { display: inline-block; padding: 2px 6px; border-radius: 5px; font-size: .66rem; font-weight: 700; }
     .op-read { background: #203752; color: #a9d0ff; }
     .op-insert { background: #1c3b2b; color: #9fe0b4; }
@@ -143,6 +288,10 @@ HTML_PAGE = """<!doctype html>
     .op-schema { background: #2c3440; color: #c7d1df; }
     .op-error { background: #41252a; color: #ffb0b5; }
     .op-guardrail { background: #35264b; color: #d8b9ff; }
+    .badge { display: inline-block; padding: 2px 6px; border-radius: 5px; font-size: .66rem; font-weight: 700; }
+    .badge.read { background: #203752; color: #a9d0ff; }
+    .badge.write { background: #1c3b2b; color: #9fe0b4; }
+    .badge.pending { background: #45371d; color: #f3d18b; }
     .status-error { color: #ff9da5; }
     .log-sql { margin: 7px 0 0; color: #c2ccda; white-space: pre-wrap; overflow-wrap: anywhere; font: .72rem/1.45 ui-monospace, monospace; }
     .table-card { padding: 11px; border: 1px solid #293344; border-radius: 8px; background: #0f151f; }
@@ -172,14 +321,45 @@ HTML_PAGE = """<!doctype html>
 <body>
   <header class="topbar">
     <div class="brand">Local SQL Chatbot</div>
-    <div class="model-label">Ollama · qwen2.5-coder:14b</div>
+    <div class="topbar-right">
+      <div class="model-label">Ollama · qwen2.5-coder:14b</div>
+      <div id="auth-controls" class="auth-controls" hidden>
+        <span id="role-badge" class="role-badge"></span>
+        <span id="logged-in-user" class="model-label"></span>
+        <button id="logout" class="logout-button" type="button">Logout</button>
+      </div>
+    </div>
   </header>
+  <section id="login-overlay" class="login-overlay">
+    <div class="login-card">
+      <h1>Sign in</h1>
+      <p>Log in to access the local database chat.</p>
+      <form id="login-form" class="login-form">
+        <input id="login-username" autocomplete="username" placeholder="Username" required>
+        <input id="login-password" type="password" autocomplete="current-password" placeholder="Password" required>
+        <button id="login-button" class="send-button" type="submit">Login</button>
+      </form>
+      <p id="login-error" class="panel-error" role="alert" hidden></p>
+      <p class="login-hint">Demo: admin / admin123 or user / user123. If configured, enter the value of SQL_CHAT_ADMIN_PASSWORD as the password—not the variable name. Restart the server after changing environment variables.</p>
+    </div>
+  </section>
   <div class="layout">
     <main class="chat-panel">
       <div class="panel-heading">
         <h1>Chat with your database</h1>
         <p class="chat-subtitle">Ask questions or request changes to your local SQLite data.</p>
       </div>
+      <section id="confirm-overlay" class="confirm-overlay" hidden>
+        <div class="confirm-card" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+          <h2 id="confirm-title">Confirm database change</h2>
+          <p class="chat-subtitle">This statement has not run yet. Confirm to apply it.</p>
+          <pre id="confirm-sql"></pre>
+          <div class="confirm-actions">
+            <button id="cancel-write" class="cancel-button" type="button">Cancel</button>
+            <button id="approve-write" class="send-button" type="button">Confirm and execute</button>
+          </div>
+        </div>
+      </section>
       <div id="chat" aria-live="polite"></div>
       <p id="error" class="panel-error" role="alert" hidden></p>
       <form id="form" class="composer">
@@ -222,9 +402,100 @@ HTML_PAGE = """<!doctype html>
     const schemaPanel = document.querySelector("#schema");
     const fileInput = document.querySelector("#media-file");
     const attachmentPreview = document.querySelector("#attachment-preview");
+    const loginOverlay = document.querySelector("#login-overlay");
+    const authControls = document.querySelector("#auth-controls");
+    const layout = document.querySelector(".layout");
     let currentFilter = "all";
     let cachedLogs = [];
     let uploadedMedia = [];
+    let sessionToken = "";
+    let currentUser = null;
+    let confirmationQueue = [];
+    let activeConfirmation = null;
+
+    function apiFetch(url, options = {}) {
+      const headers = new Headers(options.headers || {});
+      if (sessionToken) headers.set("Authorization", `Bearer ${sessionToken}`);
+      return fetch(url, { ...options, headers }).then((response) => {
+        if (response.status === 401 && sessionToken) {
+          showLogin("Your session expired. Please sign in again.");
+        }
+        return response;
+      });
+    }
+
+    function showAuthenticated(user) {
+      currentUser = user;
+      loginOverlay.hidden = true;
+      authControls.hidden = false;
+      layout.classList.add("authenticated");
+      document.querySelector("#logged-in-user").textContent = user.username;
+      const roleBadge = document.querySelector("#role-badge");
+      roleBadge.className = `role-badge ${user.role === "admin" ? "role-admin" : "role-user"}`;
+      roleBadge.textContent = user.role === "admin" ? "[ADMIN]" : "[USER - READ ONLY]";
+      document.querySelector("#attach-media").hidden = user.role !== "admin";
+      refreshSidebar();
+    }
+
+    function showLogin(message = "") {
+      sessionToken = "";
+      currentUser = null;
+      sessionStorage.removeItem("sql-chat-token");
+      sessionStorage.removeItem("sql-chat-user");
+      layout.classList.remove("authenticated");
+      authControls.hidden = true;
+      loginOverlay.hidden = false;
+      document.querySelector("#login-error").textContent = message;
+      document.querySelector("#login-error").hidden = !message;
+    }
+
+    document.querySelector("#login-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const loginError = document.querySelector("#login-error");
+      loginError.hidden = true;
+      try {
+        const response = await fetch("/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: document.querySelector("#login-username").value,
+            password: document.querySelector("#login-password").value
+          })
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "Login failed.");
+        sessionToken = result.token;
+        sessionStorage.setItem("sql-chat-token", sessionToken);
+        sessionStorage.setItem("sql-chat-user", JSON.stringify({
+          username: result.username, role: result.role
+        }));
+        document.querySelector("#login-password").value = "";
+        showAuthenticated({ username: result.username, role: result.role });
+      } catch (exception) {
+        loginError.textContent = exception.message;
+        loginError.hidden = false;
+      }
+    });
+
+    document.querySelector("#logout").addEventListener("click", async () => {
+      try {
+        await apiFetch("/logout", { method: "POST" });
+      } finally {
+        showLogin();
+      }
+    });
+
+    async function restoreSession() {
+      sessionToken = sessionStorage.getItem("sql-chat-token") || "";
+      if (!sessionToken) return;
+      try {
+        const response = await apiFetch("/session");
+        if (!response.ok) throw new Error("Session expired.");
+        showAuthenticated(await response.json());
+      } catch {
+        showLogin("Your session expired. Please sign in again.");
+      }
+    }
 
     function addMessage(role, text) {
       const element = document.createElement("div");
@@ -236,7 +507,7 @@ HTML_PAGE = """<!doctype html>
 
     function appendRichText(parent, value) {
       const text = String(value ?? "");
-      const urls = /https?:\/\/[^\s<>"']+|\/uploads\/[A-Za-z0-9._~!$&'()*+,;=@%/-]+/g;
+      const urls = /https?:\\/\\/[^\\s<>"']+|\\/uploads\\/[A-Za-z0-9._~!$&'()*+,;=@%/-]+/g;
       let position = 0;
       for (const match of text.matchAll(urls)) {
         let url = match[0];
@@ -245,8 +516,8 @@ HTML_PAGE = """<!doctype html>
         const start = match.index;
         parent.append(document.createTextNode(text.slice(position, start)));
         const pathname = new URL(url, location.origin).pathname.toLowerCase();
-        const isVideo = /\.(mp4|webm)$/.test(pathname);
-        const isImage = /\.(png|jpe?g|webp|gif)$/.test(pathname);
+        const isVideo = /\\.(mp4|webm)$/.test(pathname);
+        const isImage = /\\.(png|jpe?g|webp|gif)$/.test(pathname);
         if (isVideo) {
           const video = document.createElement("video");
           video.className = "media-preview-video";
@@ -395,9 +666,15 @@ HTML_PAGE = """<!doctype html>
         time.className = "log-time";
         time.textContent = ` ${log.timestamp}`;
         left.append(badge, time);
+        const role = document.createElement("span");
+        role.className = "log-time log-role";
+        role.textContent = log.role || "system";
+        left.append(role);
         const rows = document.createElement("span");
         rows.className = `rows-label ${log.status === "error" ? "status-error" : ""}`;
-        rows.textContent = log.status === "error" ? "error" :
+        rows.textContent = log.status === "pending" ? "awaiting confirmation" :
+          log.status === "canceled" ? "canceled; no rows changed" :
+          log.status === "error" ? "error" :
           `${["READ", "SCHEMA"].includes(log.operation) ? log.rows_affected + " returned" : log.rows_affected + " affected"}`;
         meta.append(left, rows);
         const sql = document.createElement("pre");
@@ -410,7 +687,7 @@ HTML_PAGE = """<!doctype html>
 
     async function refreshLogs() {
       try {
-        const response = await fetch("/logs");
+        const response = await apiFetch("/logs");
         if (!response.ok) throw new Error("Could not load SQL activity.");
         const payload = await response.json();
         cachedLogs = payload.logs;
@@ -426,7 +703,7 @@ HTML_PAGE = """<!doctype html>
 
     async function refreshSchema() {
       try {
-        const response = await fetch("/schema");
+        const response = await apiFetch("/schema");
         if (!response.ok) throw new Error("Could not load database schema.");
         const payload = await response.json();
         schemaPanel.replaceChildren();
@@ -511,7 +788,7 @@ HTML_PAGE = """<!doctype html>
       try {
         const formData = new FormData();
         formData.append("file", file);
-        const response = await fetch("/upload-media", { method: "POST", body: formData });
+        const response = await apiFetch("/upload-media", { method: "POST", body: formData });
         const result = await response.json();
         if (!response.ok) throw new Error(result.detail || "Media upload failed.");
         uploadedMedia.push(result);
@@ -535,7 +812,7 @@ HTML_PAGE = """<!doctype html>
       input.value = "";
       document.querySelector("#send").disabled = true;
       try {
-        const response = await fetch("/chat", {
+        const response = await apiFetch("/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ question })
@@ -559,7 +836,9 @@ HTML_PAGE = """<!doctype html>
         answer.append(telemetry);
         const sqlList = document.createElement("div");
         sqlList.className = "sql-list";
-        sqlList.textContent = "SQL executed:";
+        sqlList.textContent = result.pending_writes?.length
+          ? "SQL pending confirmation:"
+          : "SQL executed:";
         if (!result.sql_queries.length) {
           sqlList.append(document.createTextNode(" None"));
         } else {
@@ -577,6 +856,10 @@ HTML_PAGE = """<!doctype html>
           }
         }
         telemetry.append(sqlList);
+        if (Array.isArray(result.pending_writes) && result.pending_writes.length) {
+          confirmationQueue.push(...result.pending_writes);
+          showNextConfirmation();
+        }
         uploadedMedia = [];
         renderAttachmentPreviews();
         await refreshSidebar();
@@ -590,8 +873,54 @@ HTML_PAGE = """<!doctype html>
       }
     });
 
-    refreshSidebar();
-    window.setInterval(refreshLogs, 5000);
+    function showNextConfirmation() {
+      if (activeConfirmation || !confirmationQueue.length) return;
+      activeConfirmation = confirmationQueue.shift();
+      document.querySelector("#confirm-sql").textContent = activeConfirmation.sql;
+      document.querySelector("#confirm-overlay").hidden = false;
+    }
+
+    async function resolveConfirmation(confirmed) {
+      if (!activeConfirmation) return;
+      const pending = activeConfirmation;
+      activeConfirmation = null;
+      document.querySelector("#confirm-overlay").hidden = true;
+      try {
+        const response = await apiFetch("/confirm-write", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            confirmation_id: pending.confirmation_id,
+            confirmed
+          })
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "Could not resolve pending write.");
+        if (confirmed && result.success) {
+          addMessage(
+            "assistant",
+            `Confirmed. ${result.rows_affected} row(s) affected.`
+          );
+        } else if (confirmed) {
+          addMessage("assistant", `The write failed: ${result.result}`);
+        } else {
+          addMessage("assistant", "The pending change was canceled; no rows were modified.");
+        }
+        await refreshSidebar();
+      } catch (exception) {
+        const failure = addMessage("assistant", `Write confirmation failed: ${exception.message}`);
+        failure.classList.add("guardrail-note");
+      } finally {
+        showNextConfirmation();
+      }
+    }
+
+    document.querySelector("#approve-write").addEventListener("click", () => resolveConfirmation(true));
+    document.querySelector("#cancel-write").addEventListener("click", () => resolveConfirmation(false));
+    restoreSession();
+    window.setInterval(() => {
+      if (sessionToken) refreshLogs();
+    }, 5000);
   </script>
 </body>
 </html>
@@ -604,6 +933,7 @@ def _record_activity(
     status: str,
     rows_affected: int,
     latency_sec: float,
+    role: str = "system",
 ) -> None:
     entry = {
         "timestamp": datetime.now().strftime("%H:%M:%S"),
@@ -612,6 +942,7 @@ def _record_activity(
         "status": status,
         "rows_affected": rows_affected,
         "latency_sec": round(latency_sec, 4),
+        "role": role,
     }
     with _LOG_LOCK:
         ACTIVITY_LOGS.appendleft(entry)
@@ -622,6 +953,7 @@ def _record_tool_activity(
     arguments: dict[str, Any],
     result_text: str,
     latency_sec: float,
+    role: str = "system",
 ) -> None:
     status = (
         "error"
@@ -641,6 +973,7 @@ def _record_tool_activity(
             status,
             1 if status == "success" else 0,
             latency_sec,
+            role,
         )
         _record_activity(
             "SCHEMA",
@@ -648,6 +981,7 @@ def _record_tool_activity(
             status,
             len(sample_rows),
             latency_sec,
+            role,
         )
         return
 
@@ -684,6 +1018,7 @@ def _record_tool_activity(
             status,
             0,
             latency_sec,
+            role,
         )
         return
 
@@ -712,10 +1047,17 @@ def _record_tool_activity(
             operation = "DELETE"
         if status == "error":
             operation = "ERROR"
-        _record_activity(operation, statement, status, rows_affected, latency_sec)
+        _record_activity(
+            operation,
+            statement,
+            status,
+            rows_affected,
+            latency_sec,
+            role,
+        )
 
 
-def _inspect_database_schema() -> dict[str, Any]:
+def _inspect_database_schema(role: str = "system") -> dict[str, Any]:
     global _PREVIOUS_SCHEMA
     current_sql = ""
     try:
@@ -732,6 +1074,7 @@ def _inspect_database_schema() -> dict[str, Any]:
                 "success",
                 len(table_names),
                 time.perf_counter() - started_at,
+                role,
             )
             current_schema: dict[str, set[str]] = {}
             tables = []
@@ -746,6 +1089,7 @@ def _inspect_database_schema() -> dict[str, Any]:
                     "success",
                     len(column_rows),
                     time.perf_counter() - started_at,
+                    role,
                 )
                 columns = [
                     {"name": row[1], "type": row[2] or ""}
@@ -761,6 +1105,7 @@ def _inspect_database_schema() -> dict[str, Any]:
                     "success",
                     1,
                     time.perf_counter() - started_at,
+                    role,
                 )
                 tables.append(
                     {
@@ -796,6 +1141,7 @@ def _inspect_database_schema() -> dict[str, Any]:
             "error",
             0,
             0,
+            role,
         )
         raise HTTPException(
             status_code=500,
@@ -886,22 +1232,123 @@ async def index() -> HTMLResponse:
 
 
 @app.get("/logs")
-async def get_logs() -> dict[str, Any]:
+async def get_logs(
+    current_user: dict[str, str] = Depends(get_current_user),
+) -> dict[str, Any]:
     with _LOG_LOCK:
         logs = list(ACTIVITY_LOGS)
     return {"logs": logs, "limit": MAX_ACTIVITY_LOGS}
 
 
 @app.get("/schema")
-async def get_database_schema() -> dict[str, Any]:
-    return _inspect_database_schema()
+async def get_database_schema(
+    current_user: dict[str, str] = Depends(get_current_user),
+) -> dict[str, Any]:
+    return _inspect_database_schema(current_user["role"])
+
+
+@app.post("/confirm-write")
+async def confirm_write(
+    request: ConfirmWriteRequest,
+    current_user: dict[str, str] = Depends(get_current_user),
+) -> dict[str, Any]:
+    if current_user["role"] != "admin":
+        require_admin(current_user)
+
+    with _SESSION_LOCK:
+        pending = _PENDING_WRITES.get(request.confirmation_id)
+        if pending is None or pending["token"] != current_user["token"]:
+            raise HTTPException(
+                status_code=404,
+                detail="This write confirmation is invalid or no longer available.",
+            )
+        _PENDING_WRITES.pop(request.confirmation_id)
+
+    if not request.confirmed:
+        keyword_match = re.match(r"\s*(UPDATE|DELETE)\b", pending["sql"], re.I)
+        operation = keyword_match.group(1).upper() if keyword_match else "UPDATE"
+        _record_activity(
+            operation,
+            pending["sql"],
+            "canceled",
+            0,
+            0,
+            current_user["role"],
+        )
+        return {"confirmed": False, "message": "The pending change was canceled."}
+
+    is_valid, sanitized_sql, reason = validate_sql_output(
+        pending["sql"],
+        current_user["role"],
+    )
+    if not is_valid:
+        _record_activity(
+            "GUARDRAIL",
+            f"Confirmed SQL blocked: {reason}",
+            "error",
+            0,
+            0,
+            current_user["role"],
+        )
+        raise HTTPException(status_code=400, detail=reason)
+
+    try:
+        async with Client(Path(__file__).resolve().with_name("mcp_server.py")) as client:
+            result = await client.call_tool(
+                "execute_write_query",
+                {"sql": sanitized_sql},
+            )
+        result_text = _tool_result_text(result)
+    except Exception as exc:
+        _record_activity(
+            "ERROR",
+            sanitized_sql,
+            "error",
+            0,
+            0,
+            current_user["role"],
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not execute confirmed SQL: {exc}",
+        ) from exc
+
+    _record_tool_activity(
+        "execute_write_query",
+        {"sql": sanitized_sql},
+        result_text,
+        0,
+        current_user["role"],
+    )
+    try:
+        result_payload = json.loads(result_text)
+    except json.JSONDecodeError:
+        result_payload = {}
+    successful = not result_text.startswith(
+        ("SQL error:", "Query rejected:", "Tool error:")
+    )
+    return {
+        "confirmed": True,
+        "success": successful,
+        "sql": sanitized_sql,
+        "rows_affected": (
+            result_payload.get("rows_affected", 0)
+            if isinstance(result_payload, dict)
+            else 0
+        ),
+        "result": result_text,
+    }
 
 
 @app.post("/chat")
-async def chat(request: ChatRequest) -> dict[str, Any]:
+async def chat(
+    request: ChatRequest,
+    current_user: dict[str, str] = Depends(get_current_user),
+) -> dict[str, Any]:
+    role = current_user["role"]
     question = request.question.strip()
     started_at = time.perf_counter()
-    input_is_valid, input_reason = validate_user_input(question)
+    input_is_valid, input_reason = validate_user_input(question, role)
     if not input_is_valid:
         latency_sec = time.perf_counter() - started_at
         _record_activity(
@@ -910,6 +1357,7 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
             "error",
             0,
             latency_sec,
+            role,
         )
         return {
             "answer": f"Request blocked by guardrails: {input_reason}",
@@ -918,7 +1366,9 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
             "latency_seconds": round(latency_sec, 3),
             "sql_queries": [],
             "tool_traces": [],
-            "guardrail_messages": [input_reason],
+            "guardrail_messages": [],
+            "role": role,
+            "pending_writes": [],
         }
 
     total_tokens = 0
@@ -927,7 +1377,16 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
     guardrail_messages: list[str] = []
 
     async with Client(Path(__file__).resolve().with_name("mcp_server.py")) as client:
-        tools = await client.list_tools()
+        tools = [
+            tool
+            for tool in await client.list_tools()
+            if tool.name != "tag_records_by_study_hours"
+        ]
+        if role == "user":
+            tools = [
+                tool for tool in tools
+                if tool.name in {"get_schema", "run_sql_query"}
+            ]
         schema_started = time.perf_counter()
         schema_result = await client.call_tool("get_schema")
         schema_text = _tool_result_text(schema_result)
@@ -936,40 +1395,44 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
             {},
             schema_text,
             time.perf_counter() - schema_started,
+            role,
         )
         tool_traces.append(
             {"tool": "get_schema", "arguments": {}, "result": schema_text}
         )
 
+        role_instructions = (
+            "This role is strictly read-only. Use only get_schema and "
+            "run_sql_query; never attempt to modify data, columns, or media. "
+            "If asked to make a change, clearly explain that admin privileges "
+            "are required."
+            if role == "user"
+            else
+            "The admin may read and write data. Use execute_write_query for "
+            "INSERT/UPDATE/DELETE and report the affected row count. INSERT can "
+            "run directly; UPDATE and DELETE require explicit UI confirmation "
+            "before execution. For tagging study_hours_per_day into tag_as_hours, "
+            "use add_column if needed, then issue the UPDATE through "
+            "execute_write_query so it can be confirmed. To remove tag_as_hours, "
+            "use drop_tag_as_hours_column. Use add_column for new columns, with "
+            "TEXT for image/video URLs or /uploads paths. Store uploaded media "
+            "using its exact /uploads/... URL as plain text, never as a Markdown "
+            "link in SQL. For other column removals, call drop_column with the "
+            "exact table and column names. Never send ALTER TABLE through "
+            "execute_write_query."
+        )
         messages: list[Any] = [
             {
                 "role": "system",
                 "content": (
                     "Answer questions using only the SQLite table records. The schema "
                     "and sample rows are provided below; call get_schema first if exact "
-                    "column names or constraints are not known. Use run_sql_query for "
-                    "reading or counting data. Use execute_write_query for inserting, "
-                    "updating, or deleting rows, and report clearly how many rows were "
-                    "affected based on its result. For requests to classify rows by "
-                    "study_hours_per_day into tag_as_hours, use "
-                    "tag_records_by_study_hours; it safely adds the column if needed, "
-                    "sets values above 5 to good and all other values to poor. Never "
-                    "display raw JSON tool calls; after tools return, summarize their "
-                    "results in plain language. "
-                    "Only issue SELECT or WITH queries through run_sql_query. If a "
-                    "query returns an error, correct it and try again. For a request "
-                    "to remove the tag_as_hours column, call "
-                    "drop_tag_as_hours_column; never send ALTER TABLE through "
-                    "execute_write_query. Never claim a write succeeded if the tool "
-                    "returns an error. Use add_column for new columns, with TEXT "
-                    "for image/video URLs or /uploads paths. When media is uploaded, "
-                    "store its exact /uploads/... URL in the requested TEXT column. "
-                    "Treat media URLs as plain text paths: never convert them to "
-                    "Markdown links in SQL. If a user gives a path, quote that exact "
-                    "path as the SQL text value. "
-                    "For a request to delete or drop another column, call "
-                    "drop_column with its exact table_name and column_name; never "
-                    "send ALTER TABLE as SQL. "
+                    "column names or constraints are not known. Use run_sql_query "
+                    "for reading or counting data. Never display raw JSON tool calls; "
+                    "after tools return, summarize results in plain language. If a "
+                    "query returns an error, correct it and try again. Never claim "
+                    "a write succeeded if a tool returns an error. "
+                    f"{role_instructions} "
                     "Keep answers concise.\n\n"
                     f"Database schema and sample rows:\n{schema_text}"
                 ),
@@ -979,6 +1442,7 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
         ollama_tools = _to_ollama_tools(tools)
         answer = ""
         needs_final_answer = False
+        pending_writes: list[dict[str, str]] = []
 
         for _ in range(MAX_TOOL_TURNS):
             response = await _chat_with_ollama(messages, ollama_tools)
@@ -1015,12 +1479,17 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
                 if not isinstance(arguments, dict):
                     arguments = {}
                 guardrail_error = ""
+                if role == "user" and tool_name not in {
+                    "get_schema",
+                    "run_sql_query",
+                }:
+                    guardrail_error = READ_ONLY_ROLE_MESSAGE
                 if tool_name in {"run_sql_query", "execute_write_query"}:
                     sql = arguments.get("sql")
                     if not isinstance(sql, str):
                         guardrail_error = "SQL tool call did not provide a SQL string."
                     else:
-                        is_valid, sanitized_sql, reason = validate_sql_output(sql)
+                        is_valid, sanitized_sql, reason = validate_sql_output(sql, role)
                         if is_valid:
                             first_keyword = re.match(
                                 r"\s*([A-Za-z]+)", sanitized_sql
@@ -1031,20 +1500,43 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
                                 if tool_name == "run_sql_query"
                                 else {"INSERT", "UPDATE", "DELETE"}
                             )
-                            if keyword not in allowed_for_tool:
+                            if role == "user" and tool_name != "run_sql_query":
+                                guardrail_error = READ_ONLY_ROLE_MESSAGE
+                            elif keyword not in allowed_for_tool:
                                 guardrail_error = (
                                     f"{tool_name} cannot execute {keyword or 'this'} statement."
                                 )
                             else:
                                 arguments["sql"] = sanitized_sql
-                                sql_queries.append(
-                                    {
-                                        "type": "READ"
-                                        if tool_name == "run_sql_query"
-                                        else "WRITE",
+                                if (
+                                    role == "admin"
+                                    and tool_name == "execute_write_query"
+                                    and keyword in {"UPDATE", "DELETE"}
+                                ):
+                                    confirmation_id = secrets.token_urlsafe(24)
+                                    with _SESSION_LOCK:
+                                        _PENDING_WRITES[confirmation_id] = {
+                                            "token": current_user["token"],
+                                            "sql": sanitized_sql,
+                                        }
+                                    pending = {
+                                        "confirmation_id": confirmation_id,
                                         "sql": sanitized_sql,
                                     }
-                                )
+                                    pending_writes.append(pending)
+                                    sql_queries.append(
+                                        {"type": "PENDING", "sql": sanitized_sql}
+                                    )
+                                    arguments["_pending_confirmation"] = confirmation_id
+                                else:
+                                    sql_queries.append(
+                                        {
+                                            "type": "READ"
+                                            if tool_name == "run_sql_query"
+                                            else "WRITE",
+                                            "sql": sanitized_sql,
+                                        }
+                                    )
                         else:
                             guardrail_error = reason
                 elif tool_name == "add_column":
@@ -1086,6 +1578,7 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
                         "error",
                         0,
                         0,
+                        role,
                     )
                 elif tool_name not in {tool.name for tool in tools}:
                     result_text = f"Tool error: unknown tool '{tool_name}'."
@@ -1094,6 +1587,29 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
                         arguments,
                         result_text,
                         0,
+                        role,
+                    )
+                elif "_pending_confirmation" in arguments:
+                    confirmation_id = arguments.pop("_pending_confirmation")
+                    keyword_match = re.match(r"\s*(UPDATE|DELETE)\b", arguments["sql"], re.I)
+                    operation = keyword_match.group(1).upper() if keyword_match else "UPDATE"
+                    _record_activity(
+                        operation,
+                        arguments["sql"],
+                        "pending",
+                        0,
+                        0,
+                        role,
+                    )
+                    result_text = json.dumps(
+                        {
+                            "confirmation_required": True,
+                            "confirmation_id": confirmation_id,
+                            "message": (
+                                "The SQL has not run. It is awaiting explicit admin "
+                                "confirmation in the UI."
+                            ),
+                        }
                     )
                 else:
                     tool_started = time.perf_counter()
@@ -1109,6 +1625,7 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
                             "error",
                             0,
                             elapsed,
+                            role,
                         )
                         raise
                     _record_tool_activity(
@@ -1116,6 +1633,7 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
                         arguments,
                         result_text,
                         time.perf_counter() - tool_started,
+                        role,
                     )
                     if tool_name in {
                         "add_column",
@@ -1144,13 +1662,20 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
                     {"role": "tool", "tool_name": tool_name, "content": result_text}
                 )
             needs_final_answer = True
+            if pending_writes:
+                break
 
         if needs_final_answer and not answer:
             response = await _chat_with_ollama(messages)
             total_tokens += (response.prompt_eval_count or 0) + (response.eval_count or 0)
             answer = response.message.content or ""
+        if pending_writes:
+            answer = (
+                "No database changes have been made yet. Review the pending SQL "
+                "and confirm it to apply the change."
+            )
 
-    response_is_valid, response_reason = validate_response_output(answer)
+    response_is_valid, response_reason = validate_response_output(answer, role)
     if not response_is_valid:
         guardrail_messages.append(response_reason)
         _record_activity(
@@ -1159,6 +1684,7 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
             "error",
             0,
             time.perf_counter() - started_at,
+            role,
         )
         answer = f"Response blocked by guardrails: {response_reason}"
 
@@ -1170,4 +1696,6 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
         "sql_queries": sql_queries,
         "tool_traces": tool_traces,
         "guardrail_messages": guardrail_messages,
+        "role": role,
+        "pending_writes": pending_writes,
     }

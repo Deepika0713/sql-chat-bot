@@ -56,6 +56,21 @@ _DANGEROUS_SQL_WORDS = {
     "VACUUM",
 }
 _ALLOWED_SQL_STARTS = {"SELECT", "WITH", "INSERT", "UPDATE", "DELETE"}
+READ_ONLY_ROLE_MESSAGE = (
+    "GUARDRAIL BLOCK: 'user' role has read-only access. "
+    "Write and delete operations require 'admin' privileges."
+)
+_WRITE_INTENT_PATTERNS = (
+    re.compile(r"\bdelete\b", re.I),
+    re.compile(r"\bremove\s+(?:a\s+)?(?:row|record|student|column|entry)\b", re.I),
+    re.compile(r"\bupdate\b", re.I),
+    re.compile(r"\binsert\b", re.I),
+    re.compile(
+        r"\badd\s+(?:(?:a|an|new)\s+)*(?:student|row|record|column|entry)\b",
+        re.I,
+    ),
+    re.compile(r"\b(?:drop|remove)\s+(?:the\s+)?column\b", re.I),
+)
 
 
 def _unsafe_text_reason(text: str) -> str | None:
@@ -167,19 +182,21 @@ def _optional_guardrails_reason(text: str, kind: str) -> str | None:
     return None
 
 
-def validate_user_input(text: str) -> tuple[bool, str]:
-    """Return whether a user prompt passes local and installed input guards."""
+def validate_user_input(text: str, role: str = "user") -> tuple[bool, str]:
+    """Return whether a prompt passes local, role-based, and installed input guards."""
     reason = _unsafe_text_reason(text)
     if reason:
         return False, reason
+    if role == "user" and any(pattern.search(text) for pattern in _WRITE_INTENT_PATTERNS):
+        return False, READ_ONLY_ROLE_MESSAGE
     reason = _optional_guardrails_reason(text, "input")
     if reason:
         return False, reason
     return True, ""
 
 
-def validate_sql_output(sql: str) -> tuple[bool, str, str]:
-    """Validate one generated SQL statement and return its normalized form."""
+def validate_sql_output(sql: str, role: str = "user") -> tuple[bool, str, str]:
+    """Validate one generated SQL statement for safety and the caller's role."""
     sanitized_sql = sql.strip()
     if not sanitized_sql:
         return False, sanitized_sql, "Generated SQL must not be empty."
@@ -188,6 +205,15 @@ def validate_sql_output(sql: str) -> tuple[bool, str, str]:
     if not words:
         return False, sanitized_sql, "Generated SQL contains no executable statement."
     statement = words[0][0]
+    if role == "user" and (
+        statement not in {"SELECT", "WITH"}
+        or any(
+            word in {"INSERT", "UPDATE", "DELETE", "REPLACE"}
+            and depth == 0
+            for word, depth in words[1:]
+        )
+    ):
+        return False, sanitized_sql, READ_ONLY_ROLE_MESSAGE
     if statement not in _ALLOWED_SQL_STARTS:
         return (
             False,
@@ -215,7 +241,10 @@ def validate_sql_output(sql: str) -> tuple[bool, str, str]:
     return True, sanitized_sql, ""
 
 
-def validate_response_output(text: str) -> tuple[bool, str]:
+def validate_response_output(
+    text: str,
+    role: str = "user",
+) -> tuple[bool, str]:
     """Reject unsafe generated prose or dangerous SQL shown in code fences."""
     reason = _unsafe_text_reason(text)
     if reason:
@@ -242,7 +271,7 @@ def validate_response_output(text: str) -> tuple[bool, str]:
         if words and words[0][0] in (
             _ALLOWED_SQL_STARTS | _DANGEROUS_SQL_WORDS | {"REPLACE"}
         ):
-            is_valid, _, reason = validate_sql_output(block)
+            is_valid, _, reason = validate_sql_output(block, role)
             if not is_valid:
                 return False, f"Generated response contained unsafe SQL: {reason}"
     return True, ""
